@@ -28,6 +28,29 @@ def load_hparams_from_json(path) -> AttrDict:
     return AttrDict(json.loads(data))
 
 
+def _select_activation1d(h: AttrDict):
+    """Select Activation1d backend lazily to preserve optional dependencies."""
+    use_cuda = h.get("use_cuda_kernel", False)
+    use_cutile = h.get("use_cutile_kernel", False)
+    if use_cuda and use_cutile:
+        raise ValueError(
+            "Cannot enable both use_cuda_kernel and use_cutile_kernel simultaneously."
+        )
+    if use_cuda:
+        from alias_free_activation.cuda.activation1d import (
+            Activation1d as CudaActivation1d,
+        )
+
+        return CudaActivation1d
+    if use_cutile:
+        from alias_free_activation.cutile.activation1d import (
+            Activation1d as CuTileActivation1d,
+        )
+
+        return CuTileActivation1d
+    return TorchActivation1d
+
+
 class AMPBlock1(torch.nn.Module):
     """
     AMPBlock applies Snake / SnakeBeta activation functions with trainable parameters that control periodicity, defined for each layer.
@@ -91,15 +114,8 @@ class AMPBlock1(torch.nn.Module):
             self.convs2
         )  # Total number of conv layers
 
-        # Select which Activation1d, lazy-load cuda version to ensure backward compatibility
-        if self.h.get("use_cuda_kernel", False):
-            from alias_free_activation.cuda.activation1d import (
-                Activation1d as CudaActivation1d,
-            )
-
-            Activation1d = CudaActivation1d
-        else:
-            Activation1d = TorchActivation1d
+        # Select which Activation1d, lazy-load accelerated backend for backward compatibility
+        Activation1d = _select_activation1d(self.h)
 
         # Activation functions
         if activation == "snake":
@@ -191,15 +207,8 @@ class AMPBlock2(torch.nn.Module):
 
         self.num_layers = len(self.convs)  # Total number of conv layers
 
-        # Select which Activation1d, lazy-load cuda version to ensure backward compatibility
-        if self.h.get("use_cuda_kernel", False):
-            from alias_free_activation.cuda.activation1d import (
-                Activation1d as CudaActivation1d,
-            )
-
-            Activation1d = CudaActivation1d
-        else:
-            Activation1d = TorchActivation1d
+        # Select which Activation1d, lazy-load accelerated backend for backward compatibility
+        Activation1d = _select_activation1d(self.h)
 
         # Activation functions
         if activation == "snake":
@@ -258,26 +267,26 @@ class BigVGAN(
     Args:
         h (AttrDict): Hyperparameters.
         use_cuda_kernel (bool): If set to True, loads optimized CUDA kernels for AMP. This should be used for inference only, as training is not supported with CUDA kernels.
+        use_cutile_kernel (bool): If set to True, uses optional cuda.tile fused kernels for AMP supporting both inference and training (autograd backward), with automatic fallback to PyTorch if cuda.tile is unavailable.
 
     Note:
         - The `use_cuda_kernel` parameter should be used for inference only, as training with CUDA kernels is not supported.
         - Ensure that the activation function is correctly specified in the hyperparameters (h.activation).
     """
 
-    def __init__(self, h: AttrDict, use_cuda_kernel: bool = False):
+    def __init__(
+        self,
+        h: AttrDict,
+        use_cuda_kernel: bool = False,
+        use_cutile_kernel: bool = False,
+    ):
         super().__init__()
         self.h = h
         self.h["use_cuda_kernel"] = use_cuda_kernel
+        self.h["use_cutile_kernel"] = use_cutile_kernel
 
-        # Select which Activation1d, lazy-load cuda version to ensure backward compatibility
-        if self.h.get("use_cuda_kernel", False):
-            from alias_free_activation.cuda.activation1d import (
-                Activation1d as CudaActivation1d,
-            )
-
-            Activation1d = CudaActivation1d
-        else:
-            Activation1d = TorchActivation1d
+        # Select which Activation1d, lazy-load accelerated backend for backward compatibility
+        Activation1d = _select_activation1d(self.h)
 
         self.num_kernels = len(h.resblock_kernel_sizes)
         self.num_upsamples = len(h.upsample_rates)
@@ -426,6 +435,7 @@ class BigVGAN(
         map_location: str = "cpu",  # Additional argument
         strict: bool = False,  # Additional argument
         use_cuda_kernel: bool = False,
+        use_cutile_kernel: bool = False,
         **model_kwargs,
     ):
         """Load Pytorch pretrained weights and return the loaded model."""
@@ -459,7 +469,11 @@ class BigVGAN(
             print(
                 f"[WARNING] For detail, see the official GitHub repository: https://github.com/NVIDIA/BigVGAN?tab=readme-ov-file#using-custom-cuda-kernel-for-synthesis"
             )
-        model = cls(h, use_cuda_kernel=use_cuda_kernel)
+        model = cls(
+            h,
+            use_cuda_kernel=use_cuda_kernel,
+            use_cutile_kernel=use_cutile_kernel,
+        )
 
         # Download and load pretrained generator weight
         if os.path.isdir(model_id):
