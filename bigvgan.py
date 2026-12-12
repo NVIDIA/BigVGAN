@@ -268,6 +268,7 @@ class BigVGAN(
         h (AttrDict): Hyperparameters.
         use_cuda_kernel (bool): If set to True, loads optimized CUDA kernels for AMP. This should be used for inference only, as training is not supported with CUDA kernels.
         use_cutile_kernel (bool): If set to True, uses optional cuda.tile fused kernels for AMP supporting both inference and training (autograd backward), with automatic fallback to PyTorch if cuda.tile is unavailable.
+        use_cutile_mrf (bool): If set to True, macro-fuses supported 3-branch AMPBlock1 MRF stages using cuda.tile Ozaki FP16 2-CTA Conv1d + fused anti-aliased activation (inference + full training autograd), with automatic fallback for unsupported stages.
 
     Note:
         - The `use_cuda_kernel` parameter should be used for inference only, as training with CUDA kernels is not supported.
@@ -279,11 +280,14 @@ class BigVGAN(
         h: AttrDict,
         use_cuda_kernel: bool = False,
         use_cutile_kernel: bool = False,
+        use_cutile_mrf: bool = False,
     ):
         super().__init__()
         self.h = h
         self.h["use_cuda_kernel"] = use_cuda_kernel
         self.h["use_cutile_kernel"] = use_cutile_kernel
+        self.h["use_cutile_mrf"] = use_cutile_mrf
+        self.use_cutile_mrf = use_cutile_mrf
 
         # Select which Activation1d, lazy-load accelerated backend for backward compatibility
         Activation1d = _select_activation1d(self.h)
@@ -336,6 +340,18 @@ class BigVGAN(
                     resblock_class(h, ch, k, d, activation=h.activation)
                 )
 
+        # Optional non-Module MRF macro-fusion wrappers (keeps state_dict keys identical)
+        self._mrf_stages = None
+        if self.use_cutile_mrf:
+            from alias_free_activation.cutile.mrf_fused import FusedMRFStage
+
+            self._mrf_stages = [
+                FusedMRFStage(
+                    self.resblocks[i * self.num_kernels : (i + 1) * self.num_kernels]
+                )
+                for i in range(self.num_upsamples)
+            ]
+
         # Post-conv
         activation_post = (
             activations.Snake(ch, alpha_logscale=h.snake_logscale)
@@ -376,13 +392,16 @@ class BigVGAN(
             for i_up in range(len(self.ups[i])):
                 x = self.ups[i][i_up](x)
             # AMP blocks
-            xs = None
-            for j in range(self.num_kernels):
-                if xs is None:
-                    xs = self.resblocks[i * self.num_kernels + j](x)
-                else:
-                    xs += self.resblocks[i * self.num_kernels + j](x)
-            x = xs / self.num_kernels
+            if self._mrf_stages is not None:
+                x = self._mrf_stages[i](x)
+            else:
+                xs = None
+                for j in range(self.num_kernels):
+                    if xs is None:
+                        xs = self.resblocks[i * self.num_kernels + j](x)
+                    else:
+                        xs += self.resblocks[i * self.num_kernels + j](x)
+                x = xs / self.num_kernels
 
         # Post-conv
         x = self.activation_post(x)
@@ -436,6 +455,7 @@ class BigVGAN(
         strict: bool = False,  # Additional argument
         use_cuda_kernel: bool = False,
         use_cutile_kernel: bool = False,
+        use_cutile_mrf: bool = False,
         **model_kwargs,
     ):
         """Load Pytorch pretrained weights and return the loaded model."""
@@ -473,6 +493,7 @@ class BigVGAN(
             h,
             use_cuda_kernel=use_cuda_kernel,
             use_cutile_kernel=use_cutile_kernel,
+            use_cutile_mrf=use_cutile_mrf,
         )
 
         # Download and load pretrained generator weight
